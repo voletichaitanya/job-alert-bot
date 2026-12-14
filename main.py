@@ -1,5 +1,7 @@
 
 import os
+import re
+from urllib.parse import parse_qs, urlparse
 import json
 import time
 import smtplib
@@ -12,7 +14,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 
 
 # ================= CONFIGURATION =================
@@ -291,91 +293,111 @@ def open_active_jobs(driver):
 # ================= EXTRACT ACTIVE JOBS =================
 
 def clean_text(value):
-    return " ".join(value.replace("\u00a0", " ").split()).strip()
+    return " ".join(value.split())
+
+
+OPEN_TAB = (
+    By.XPATH,
+    "//button[starts-with(translate(normalize-space(.),"
+    "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'open to apply')]",
+)
+JOB_CARD = (By.CSS_SELECTOR, "div.grid.grid-cols-1.gap-6 > article")
+EMPTY_HEADING = (By.CSS_SELECTOR, "div.rounded-xl.border-dashed > p")
+
+
+def read_jobs_state(driver):
+    """Return (state, listings, explanation); never infer zero from missing rows."""
+    page = urlparse(driver.current_url)
+    if page.path.rstrip("/") != "/student/cr/job-listings" or (
+        parse_qs(page.query).get("tab") != ["open"]
+    ):
+        return "pending", [], "Not on the Open to Apply results URL."
+
+    tabs = [el for el in driver.find_elements(*OPEN_TAB) if el.is_displayed()]
+    if len(tabs) != 1:
+        return "pending", [], "Could not identify one visible Open to Apply tab."
+    match = re.fullmatch(r"open to apply\s*\(\s*(\d+)\s*\)",
+                         clean_text(tabs[0].text), flags=re.IGNORECASE)
+    if match is None:
+        return "pending", [], "The Open to Apply count is not available."
+    total = int(match.group(1))
+
+    cards = [el for el in driver.find_elements(*JOB_CARD) if el.is_displayed()]
+    listings = []
+    for card in cards:
+        heading = [el for el in card.find_elements(By.CSS_SELECTOR, "h3")
+                   if el.is_displayed() and clean_text(el.text)]
+        detail = [el for el in card.find_elements(By.TAG_NAME, "button")
+                  if el.is_displayed() and "view details" in clean_text(el.text).casefold()]
+        if heading and detail and clean_text(card.text):
+            listings.append(clean_text(card.text))
+    if cards and len(listings) != len(cards):
+        return "pending", [], "Some visible cards lacked a listing heading or details button."
+
+    # Only read a legacy table if its headers identify it as a jobs table.
+    if not cards:
+        tables = []
+        for table in driver.find_elements(By.CSS_SELECTOR, "table"):
+            if not table.is_displayed():
+                continue
+            headers = [clean_text(h.text).casefold()
+                       for h in table.find_elements(By.CSS_SELECTOR, "thead th")]
+            company = any("company" in h or "employer" in h for h in headers)
+            role = any(h in {"job", "position", "designation", "job title", "title"}
+                       or "role" in h for h in headers)
+            if company and role:
+                tables.append(table)
+        if len(tables) > 1:
+            return "pending", [], "More than one visible jobs table."
+        if tables:
+            for row in tables[0].find_elements(By.CSS_SELECTOR, "tbody tr"):
+                if not row.is_displayed():
+                    continue
+                values = [clean_text(cell.text)
+                          for cell in row.find_elements(By.TAG_NAME, "td")]
+                values = [value for value in values if value]
+                if len(values) >= 2:
+                    listings.append(" | ".join(values))
+
+    empty_heading = any(
+        el.is_displayed() and clean_text(el.text).casefold() == "no opportunities at the moment"
+        for el in driver.find_elements(*EMPTY_HEADING)
+    )
+
+    if total == 0 and empty_heading and not cards and not listings:
+        return "empty", [], "Zero count and visible empty message agree."
+    if total > 0 and len(listings) == total and not empty_heading:
+        return "ready", list({job.casefold(): job for job in listings}.values()), (
+            f"Read {total} rendered listings."
+        )
+    return "pending", [], (
+        f"Portal count: {total}; readable listings: {len(listings)}; "
+        f"visible empty message: {empty_heading}. "
+        "The layout may be unknown, still loading, or paginated."
+    )
 
 
 def extract_jobs(driver):
-    jobs = {}
+    last = "Waiting for the jobs section."
 
-    # Strategy 1: Read table rows.
-    rows = driver.find_elements(
-        By.CSS_SELECTOR,
-        "table tbody tr"
-    )
+    def terminal_state(browser):
+        nonlocal last
+        try:
+            state, jobs, last = read_jobs_state(browser)
+            # Return a tuple because a confirmed empty list alone is falsey.
+            return (state, jobs) if state in {"ready", "empty"} else False
+        except StaleElementReferenceException:
+            last = "The portal was still replacing its listings."
+            return False
 
-    for row in rows:
-        if not row.is_displayed():
-            continue
+    try:
+        state, jobs = WebDriverWait(driver, 30, poll_frequency=0.5).until(terminal_state)
+    except TimeoutException as exc:
+        save_debug(driver, "job_extraction_failed")
+        raise RuntimeError(f"Could not verify Open to Apply. {last}") from exc
 
-        cells = row.find_elements(By.TAG_NAME, "td")
-
-        values = [
-            clean_text(cell.text)
-            for cell in cells
-            if clean_text(cell.text)
-        ]
-
-        if len(values) >= 2:
-            # Retain the visible job details for comparison.
-            job = " | ".join(values)
-
-            if job:
-                jobs[job.casefold()] = job
-
-    if jobs:
-        print("Extracted listings from table:", len(jobs))
-        return list(jobs.values())
-
-    # Strategy 2: Common job-card layouts.
-    # These selectors are fallbacks, not verified Codegnan selectors.
-    selectors = [
-        "[data-testid*='job']",
-        "[class*='job-card']",
-        "[class*='jobCard']",
-        "[class*='job-listing']",
-        "[class*='JobCard']"
-    ]
-
-    for selector in selectors:
-        for card in driver.find_elements(By.CSS_SELECTOR, selector):
-            if not card.is_displayed():
-                continue
-
-            text = clean_text(card.text)
-
-            if 8 <= len(text) <= 2500:
-                jobs[text.casefold()] = text
-
-        if jobs:
-            print(
-                f"Extracted candidate cards using {selector}: "
-                f"{len(jobs)}"
-            )
-            return list(jobs.values())
-
-    # Distinguish a genuinely empty Open to Apply tab from
-    # an extraction failure.
-    body = clean_text(
-        driver.find_element(By.TAG_NAME, "body").text
-    ).lower()
-
-    valid_empty_messages = [
-        "no opportunities at the moment",
-        "no eligible roles open for application",
-        "no jobs available"
-    ]
-
-    if any(message in body for message in valid_empty_messages):
-        print("Portal explicitly reports no active opportunities.")
-        return []
-
-    save_debug(driver, "job_extraction_failed")
-
-    raise RuntimeError(
-        "No listings extracted and no confirmed empty-state message "
-        "was found. Inspect the debug HTML before changing jobs.json."
-    )
-
+    print(f"Open to Apply: {state}. {last}")
+    return jobs
 
 # ================= MAIN =================
 
